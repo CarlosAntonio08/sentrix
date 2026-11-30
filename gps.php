@@ -2,11 +2,25 @@
 require_once __DIR__ . '/includes/auth.php';
 
 $rastreadores = $pdo->query(
-    "SELECT g.id, g.nome, g.tipo, g.ativo, l.velocidade_kmh, l.registrado_em
+    "SELECT
+        g.id,
+        g.nome,
+        g.tipo,
+        g.ativo,
+        l.velocidade_kmh,
+        l.registrado_em
      FROM gps_dispositivos g
-     LEFT JOIN gps_localizacoes l ON l.id = (
-         SELECT id FROM gps_localizacoes WHERE gps_dispositivo_id = g.id
-         ORDER BY registrado_em DESC, id DESC LIMIT 1)
+     LEFT JOIN (
+         SELECT
+             gps_dispositivo_id,
+             velocidade_kmh,
+             registrado_em,
+             ROW_NUMBER() OVER (
+                 PARTITION BY gps_dispositivo_id
+                 ORDER BY registrado_em DESC, id DESC
+             ) AS rn
+         FROM gps_localizacoes
+     ) l ON l.gps_dispositivo_id = g.id AND l.rn = 1
      ORDER BY g.nome"
 )->fetchAll();
 
