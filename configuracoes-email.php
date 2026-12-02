@@ -1,11 +1,10 @@
 <?php
 /**
- * Admin → E-mail: configura o Gmail usado para enviar os links de acesso,
- * envia um e-mail de teste e mostra o histórico de envios.
- * As configurações ficam em config/email.local.php (bloqueado para a web).
+ * Admin → E-mail: mostra o provedor configurado, envia um e-mail de teste
+ * e apresenta o histórico. Em produção, as credenciais da Brevo vêm do Render.
  */
-require_once __DIR__ . '/includes/auth.php';
-require_once __DIR__ . '/includes/email.php';
+require_once 'includes/auth.php';
+require_once 'includes/email.php';
 exigir_permissao('gerenciar_usuarios');
 
 const ARQUIVO_EMAIL_LOCAL = __DIR__ . '/config/email.local.php';
@@ -26,8 +25,8 @@ function gravar_config_email(array $c): bool
 
 $erros = [];
 $form = [
-    'usuario'   => MAIL_USUARIO,
-    'remetente' => MAIL_REMETENTE_NOME,
+    'usuario'   => email_provedor() === 'brevo' ? BREVO_SENDER_EMAIL : MAIL_USUARIO,
+    'remetente' => email_provedor() === 'brevo' ? BREVO_SENDER_NAME : MAIL_REMETENTE_NOME,
     'host'      => MAIL_SMTP_HOST,
     'porta'     => (string) MAIL_SMTP_PORTA,
     'confirmar' => LOGIN_CONFIRMAR_EMAIL,
@@ -88,7 +87,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($r['status'] === 'enviado') {
             flash('ok', 'E-mail de teste enviado para ' . $usuarioLogado['email'] . '. Confira a caixa de entrada (e o Spam).');
         } elseif ($r['status'] === 'demonstracao') {
-            flash('info', 'Modo demonstração: o e-mail foi gerado, mas não saiu. Configure o Gmail acima para enviar de verdade.');
+            flash('info', email_provedor() === 'brevo'
+                ? 'Modo demonstração: configure BREVO_API_KEY, BREVO_SENDER_EMAIL e SENTRIX_MAIL_PROVIDER no ambiente do Render.'
+                : 'Modo demonstração: o e-mail foi gerado, mas não saiu. Configure o provedor de e-mail para enviar de verdade.');
         } else {
             flash('erro', explicar_erro_email($r['erro']));
         }
@@ -101,7 +102,7 @@ $historico = $pdo->query(
 )->fetchAll();
 
 $titulo = 'E-mail — Sentrix Guard Flow';
-require_once __DIR__ . '/includes/header.php';
+require_once 'includes/header.php';
 ?>
 
 <main>
@@ -110,25 +111,32 @@ require_once __DIR__ . '/includes/header.php';
     <div class="page-hero-inner">
       <span class="section-label">// ADMINISTRAÇÃO</span>
       <h1 class="page-hero-title">ENVIO DE <span class="accent">E-MAIL</span></h1>
-      <p class="page-hero-desc">Conta usada para enviar os links de acesso do login.</p>
+      <p class="page-hero-desc">Serviço utilizado para enviar os links de acesso e mensagens de confirmação.</p>
     </div>
   </section>
 
   <section class="page-section">
     <div class="page-section-inner">
-      <?php require __DIR__ . '/includes/abas-admin.php'; ?>
+      <?php require 'includes/abas-admin.php'; ?>
       <?= flash_exibir() ?>
 
       <?php if (email_configurado()): ?>
         <div class="status-card status-card-ok">
           <span class="device-dot device-dot-online"></span>
-          <div><strong>Envio ativo</strong><p>Os e-mails saem por <?= e(MAIL_USUARIO) ?> (<?= e(MAIL_SMTP_HOST) ?>:<?= (int) MAIL_SMTP_PORTA ?>).</p></div>
+          <?php if (email_provedor() === 'brevo'): ?>
+            <div><strong>Envio ativo pela API HTTPS</strong><p>Os e-mails são enviados pela Brevo usando <?= e(BREVO_SENDER_EMAIL) ?>. A conexão utiliza HTTPS, compatível com o Render Free.</p></div>
+          <?php else: ?>
+            <div><strong>Envio ativo por SMTP</strong><p>Os e-mails saem por <?= e(MAIL_USUARIO) ?> (<?= e(MAIL_SMTP_HOST) ?>:<?= (int) MAIL_SMTP_PORTA ?>).</p></div>
+          <?php endif; ?>
         </div>
       <?php else: ?>
         <div class="status-card status-card-demo">
           <span class="device-dot device-dot-manutencao"></span>
-          <div><strong>Modo demonstração</strong><p>Os e-mails são gerados, mas não saem: aparecem na caixa de saída durante o login.
-            Configure um Gmail abaixo para enviar de verdade.</p></div>
+          <?php if (email_provedor() === 'brevo'): ?>
+            <div><strong>Configuração da Brevo pendente</strong><p>Os e-mails ainda ficam em modo demonstração. Configure a chave da API e o remetente nas variáveis de ambiente do serviço no Render.</p></div>
+          <?php else: ?>
+            <div><strong>Modo demonstração</strong><p>Os e-mails são gerados, mas não saem: aparecem na caixa de saída durante o login. Configure um provedor de e-mail para enviar de verdade.</p></div>
+          <?php endif; ?>
         </div>
       <?php endif; ?>
 
@@ -136,72 +144,103 @@ require_once __DIR__ . '/includes/header.php';
         <p class="msg msg-info">ℹ A confirmação por e-mail no login está <strong>desligada</strong>: o acesso é liberado só com a senha.</p>
       <?php endif; ?>
 
-      <div class="panel-grid">
-        <div class="panel-block">
-          <h2 class="block-title">Configurar</h2>
-          <?php if ($erros): ?>
-            <div class="msg msg-erro" role="alert"><ul><?php foreach ($erros as $er): ?><li><?= e($er) ?></li><?php endforeach; ?></ul></div>
-          <?php endif; ?>
-          <form method="POST" action="configuracoes-email.php" class="form-stack">
-            <?= csrf_campo() ?>
-            <input type="hidden" name="acao" value="salvar">
+      <?php if (email_provedor() === 'brevo'): ?>
+        <div class="panel-grid">
+          <div class="panel-block">
+            <h2 class="block-title">Integração Brevo — API HTTPS</h2>
+            <p class="form-hint">O Render Free bloqueia conexões SMTP de saída nas portas 25, 465 e 587. O Sentrix agora pode enviar e-mails pela API HTTPS da Brevo, na porta 443, sem alterar o restante do sistema.</p>
+            <p><strong>Variáveis que precisam estar configuradas no Render:</strong></p>
+            <ul class="passos-gmail">
+              <li><code>SENTRIX_MAIL_PROVIDER</code> = <code>brevo</code></li>
+              <li><code>BREVO_API_KEY</code> = sua chave privada da API Brevo</li>
+              <li><code>BREVO_SENDER_EMAIL</code> = remetente cadastrado e verificado na Brevo</li>
+              <li><code>BREVO_SENDER_NAME</code> = <code>Sentrix Guard Flow</code></li>
+            </ul>
+            <p class="form-hint">A chave da API é mantida somente no ambiente do servidor. Não a coloque em campos do site, arquivos públicos, JavaScript ou repositórios.</p>
+            <form method="POST" action="configuracoes-email.php" class="mt-28">
+              <?= csrf_campo() ?>
+              <input type="hidden" name="acao" value="testar">
+              <button type="submit" class="btn-outline btn-block">Enviar e-mail de teste para <?= e($usuarioLogado['email']) ?></button>
+            </form>
+          </div>
 
-            <label class="form-label" for="usuario">Gmail que vai enviar</label>
-            <input class="form-input" id="usuario" name="usuario" type="email" value="<?= e($form['usuario']) ?>" placeholder="sentrix.tcc@gmail.com" autocomplete="off">
-
-            <label class="form-label" for="senha">Senha de app (16 letras)</label>
-            <input class="form-input" id="senha" name="senha" type="password" autocomplete="new-password"
-                   placeholder="<?= MAIL_SENHA !== '' ? '•••••••••••••••• (salva — deixe em branco para manter)' : 'abcd efgh ijkl mnop' ?>">
-
-            <label class="form-label" for="remetente">Nome do remetente</label>
-            <input class="form-input" id="remetente" name="remetente" maxlength="80" value="<?= e($form['remetente']) ?>">
-
-            <details class="instalador-avancado mt-28">
-              <summary>Opções avançadas</summary>
-              <div class="form-row">
-                <div>
-                  <label class="form-label" for="host">Servidor SMTP</label>
-                  <input class="form-input" id="host" name="host" value="<?= e($form['host']) ?>">
-                </div>
-                <div>
-                  <label class="form-label" for="porta">Porta</label>
-                  <input class="form-input" id="porta" name="porta" inputmode="numeric" value="<?= e($form['porta']) ?>">
-                </div>
-              </div>
-              <label class="form-label" for="app_url">Endereço do site nos links (opcional)</label>
-              <input class="form-input" id="app_url" name="app_url" value="<?= e($form['app_url']) ?>" placeholder="https://sentrix.seudominio.com">
-              <p class="form-hint">Em branco, o sistema usa o endereço atual (<?= e(url_base()) ?>).
-                Preencha quando o site estiver publicado na internet.</p>
-              <label class="form-check">
-                <input type="checkbox" name="confirmar" value="1" <?= $form['confirmar'] ? 'checked' : '' ?>>
-                <span>Exigir o link por e-mail para entrar (recomendado)</span>
-              </label>
-            </details>
-
-            <button type="submit" class="btn-primary form-submit">Salvar</button>
-          </form>
-          <form method="POST" action="configuracoes-email.php" class="mt-28">
-            <?= csrf_campo() ?>
-            <input type="hidden" name="acao" value="testar">
-            <button type="submit" class="btn-outline btn-block">Enviar e-mail de teste para <?= e($usuarioLogado['email']) ?></button>
-          </form>
+          <div class="panel-block">
+            <h2 class="block-title">Como ativar o envio</h2>
+            <ol class="passos-gmail">
+              <li>Crie uma conta na <a href="https://www.brevo.com/" target="_blank" rel="noopener">Brevo</a> e abra as configurações da conta.</li>
+              <li>Cadastre um remetente em <strong>Senders / Remetentes</strong>. Se utilizar um endereço Gmail, confirme o código recebido nesse e-mail. A Brevo recomenda domínio próprio autenticado para melhorar a entrega.</li>
+              <li>Gere uma chave de API nas configurações da Brevo e copie-a. Não compartilhe essa chave.</li>
+              <li>No painel do Render, abra o serviço do Sentrix, entre em <strong>Environment</strong> e adicione as quatro variáveis mostradas ao lado.</li>
+              <li>Salve as variáveis e aguarde o novo deploy. Depois volte aqui e clique em <strong>Enviar e-mail de teste</strong>.</li>
+            </ol>
+            <p class="form-hint">Documentação: <a href="https://developers.brevo.com/docs/send-a-transactional-email" target="_blank" rel="noopener">Enviar e-mail transacional pela API Brevo</a>.</p>
+          </div>
         </div>
+      <?php else: ?>
+        <?php /* Configuração SMTP mantida para instalação local/XAMPP. */ ?>
+        <div class="panel-grid">
+          <div class="panel-block">
+            <h2 class="block-title">Configurar SMTP local</h2>
+            <?php if ($erros): ?>
+              <div class="msg msg-erro" role="alert"><ul><?php foreach ($erros as $er): ?><li><?= e($er) ?></li><?php endforeach; ?></ul></div>
+            <?php endif; ?>
+            <form method="POST" action="configuracoes-email.php" class="form-stack">
+              <?= csrf_campo() ?>
+              <input type="hidden" name="acao" value="salvar">
 
-        <div class="panel-block">
-          <h2 class="block-title">Como criar a senha de app do Gmail</h2>
-          <ol class="passos-gmail">
-            <li>Use uma conta Gmail própria do projeto (ex.: <em>sentrix.tcc@gmail.com</em>).</li>
-            <li>Ative a <strong>Verificação em duas etapas</strong> em
-              <a href="https://myaccount.google.com/signinoptions/twosv" target="_blank" rel="noopener">myaccount.google.com/signinoptions/twosv</a>.</li>
-            <li>Abra <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a>,
-              digite o nome <strong>Sentrix</strong> e clique em <strong>Criar</strong>.</li>
-            <li>Copie a senha de <strong>16 letras</strong> que aparece e cole no campo ao lado.</li>
-            <li>Clique em <strong>Salvar</strong> e depois em <strong>Enviar e-mail de teste</strong>.</li>
-          </ol>
-          <p class="form-hint">A senha normal do Gmail não funciona aqui: o Google exige a senha de app.
-            Ela fica gravada só neste computador, em <code>config/email.local.php</code>.</p>
+              <label class="form-label" for="usuario">E-mail que vai enviar</label>
+              <input class="form-input" id="usuario" name="usuario" type="email" value="<?= e($form['usuario']) ?>" placeholder="sentrix.tcc@gmail.com" autocomplete="off">
+
+              <label class="form-label" for="senha">Senha de app (16 letras)</label>
+              <input class="form-input" id="senha" name="senha" type="password" autocomplete="new-password"
+                     placeholder="<?= MAIL_SENHA !== '' ? '•••••••••••••••• (salva — deixe em branco para manter)' : 'abcd efgh ijkl mnop' ?>">
+
+              <label class="form-label" for="remetente">Nome do remetente</label>
+              <input class="form-input" id="remetente" name="remetente" maxlength="80" value="<?= e($form['remetente']) ?>">
+
+              <details class="instalador-avancado mt-28">
+                <summary>Opções avançadas</summary>
+                <div class="form-row">
+                  <div>
+                    <label class="form-label" for="host">Servidor SMTP</label>
+                    <input class="form-input" id="host" name="host" value="<?= e($form['host']) ?>">
+                  </div>
+                  <div>
+                    <label class="form-label" for="porta">Porta</label>
+                    <input class="form-input" id="porta" name="porta" inputmode="numeric" value="<?= e($form['porta']) ?>">
+                  </div>
+                </div>
+                <label class="form-label" for="app_url">Endereço do site nos links (opcional)</label>
+                <input class="form-input" id="app_url" name="app_url" value="<?= e($form['app_url']) ?>" placeholder="https://sentrix.seudominio.com">
+                <p class="form-hint">Em branco, o sistema usa o endereço atual (<?= e(url_base()) ?>).</p>
+                <label class="form-check">
+                  <input type="checkbox" name="confirmar" value="1" <?= $form['confirmar'] ? 'checked' : '' ?>>
+                  <span>Exigir o link por e-mail para entrar (recomendado)</span>
+                </label>
+              </details>
+
+              <button type="submit" class="btn-primary form-submit">Salvar</button>
+            </form>
+            <form method="POST" action="configuracoes-email.php" class="mt-28">
+              <?= csrf_campo() ?>
+              <input type="hidden" name="acao" value="testar">
+              <button type="submit" class="btn-outline btn-block">Enviar e-mail de teste para <?= e($usuarioLogado['email']) ?></button>
+            </form>
+          </div>
+
+          <div class="panel-block">
+            <h2 class="block-title">Como criar a senha de app do Gmail</h2>
+            <ol class="passos-gmail">
+              <li>Use uma conta Gmail própria do projeto.</li>
+              <li>Ative a verificação em duas etapas na sua Conta Google.</li>
+              <li>Gere uma senha de app de 16 letras.</li>
+              <li>Copie a senha e cole no campo correspondente.</li>
+              <li>Clique em Salvar e depois em Enviar e-mail de teste.</li>
+            </ol>
+            <p class="form-hint">Esta opção SMTP é indicada para ambientes locais ou hospedagens que permitam conexões SMTP. No Render Free, selecione a integração Brevo por API HTTPS.</p>
+          </div>
         </div>
-      </div>
+      <?php endif; ?>
 
       <div class="panel-block mt-28">
         <h2 class="block-title">Últimos e-mails</h2>
@@ -230,4 +269,4 @@ require_once __DIR__ . '/includes/header.php';
   </section>
 </main>
 
-<?php require_once __DIR__ . '/includes/footer.php'; ?>
+<?php require_once 'includes/footer.php'; ?>
