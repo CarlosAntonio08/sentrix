@@ -1,10 +1,10 @@
 <?php
 /**
- * Envio de e-mails (PHPMailer + SMTP, ex.: Gmail) e modelo visual dos e-mails.
+ * Envio de e-mails pela API HTTPS da Brevo (produção) ou SMTP (ambiente local)
+ * e modelo visual das mensagens.
  *
- * Todo e-mail fica registrado na tabela emails_enviados. Quando o SMTP não está
- * configurado, o e-mail não sai de verdade (status "demonstracao") e pode ser
- * visto na caixa de saída de demonstração — útil para apresentar sem internet.
+ * Todo e-mail fica registrado na tabela emails_enviados. Sem credenciais válidas,
+ * o sistema usa o modo demonstração e registra a mensagem na caixa de saída.
  */
 require_once __DIR__ . '/../lib/PHPMailer/Exception.php';
 require_once __DIR__ . '/../lib/PHPMailer/PHPMailer.php';
@@ -12,22 +12,117 @@ require_once __DIR__ . '/../lib/PHPMailer/SMTP.php';
 
 use PHPMailer\PHPMailer\PHPMailer;
 
+function email_provedor(): string
+{
+    $provedor = strtolower(trim((string) MAIL_PROVIDER));
+    return in_array($provedor, ['brevo', 'smtp'], true) ? $provedor : 'smtp';
+}
+
 function email_configurado(): bool
 {
+    if (email_provedor() === 'brevo') {
+        return BREVO_API_KEY !== '' && filter_var(BREVO_SENDER_EMAIL, FILTER_VALIDATE_EMAIL) !== false;
+    }
+
     return MAIL_USUARIO !== '' && MAIL_SENHA !== '';
 }
 
-/** Endereço base do site para montar links (ex.: http://127.0.0.1:8000/). */
-function url_base(): string
+/** Envia uma mensagem pela API HTTPS da Brevo (porta 443, compatível com Render Free). */
+function enviar_email_brevo(string $para, string $assunto, string $html, string $texto): array
 {
-    if (APP_URL !== '') {
-        return rtrim(APP_URL, '/') . '/';
+    if (!function_exists('json_encode')) {
+        return ['ok' => false, 'erro' => 'A extensão JSON do PHP não está disponível.'];
     }
-    $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-        || ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https';
-    $host  = $_SERVER['HTTP_HOST'] ?? 'localhost';
-    $pasta = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/')), '/');
-    return ($https ? 'https' : 'http') . '://' . $host . $pasta . '/';
+
+    $payload = [
+        'sender' => [
+            'name'  => BREVO_SENDER_NAME,
+            'email' => BREVO_SENDER_EMAIL,
+        ],
+        'to' => [['email' => $para]],
+        'subject' => $assunto,
+        'htmlContent' => $html,
+        'textContent' => $texto,
+    ];
+
+    $json = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($json === false) {
+        return ['ok' => false, 'erro' => 'Não foi possível preparar o conteúdo do e-mail.'];
+    }
+
+    $headers = [
+        'accept: application/json',
+        'content-type: application/json',
+        'api-key: ' . BREVO_API_KEY,
+    ];
+    $url = 'https://api.brevo.com/v3/smtp/email';
+    $resposta = false;
+    $codigoHttp = 0;
+    $erroConexao = '';
+
+    // Usa cURL quando disponível; caso contrário, usa o stream HTTPS nativo do PHP.
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $json,
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 8,
+            CURLOPT_TIMEOUT => 15,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+        ]);
+        $resposta = curl_exec($ch);
+        $codigoHttp = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        if ($resposta === false) {
+            $erroConexao = curl_error($ch);
+        }
+        curl_close($ch);
+    } else {
+        $contexto = stream_context_create([
+            'http' => [
+                'method' => 'POST',
+                'header' => implode("\r\n", $headers),
+                'content' => $json,
+                'timeout' => 15,
+                'ignore_errors' => true,
+            ],
+            'ssl' => [
+                'verify_peer' => true,
+                'verify_peer_name' => true,
+            ],
+        ]);
+        $resposta = @file_get_contents($url, false, $contexto);
+        foreach (($http_response_header ?? []) as $cabecalho) {
+            if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $cabecalho, $m)) {
+                $codigoHttp = (int) $m[1];
+            }
+        }
+        if ($resposta === false) {
+            $ultimoErro = error_get_last();
+            $erroConexao = $ultimoErro['message'] ?? 'Não foi possível abrir a conexão HTTPS.';
+        }
+    }
+
+    if ($resposta === false) {
+        return ['ok' => false, 'erro' => 'Falha na conexão HTTPS com a Brevo: ' . $erroConexao];
+    }
+
+    if ($codigoHttp >= 200 && $codigoHttp < 300) {
+        return ['ok' => true, 'erro' => null];
+    }
+
+    $dadosErro = json_decode((string) $resposta, true);
+    $mensagem = is_array($dadosErro)
+        ? ($dadosErro['message'] ?? $dadosErro['code'] ?? 'A API recusou o envio.')
+        : 'A API recusou o envio.';
+    if (is_array($mensagem)) {
+        $mensagem = json_encode($mensagem, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: 'A API recusou o envio.';
+    }
+    $mensagem = (string) $mensagem;
+
+    return ['ok' => false, 'erro' => 'Brevo HTTP ' . $codigoHttp . ': ' . $mensagem];
 }
 
 /**
@@ -40,37 +135,47 @@ function enviar_email(PDO $pdo, ?int $usuarioId, string $para, string $assunto, 
     $erro   = null;
 
     if (email_configurado()) {
-        $mail = new PHPMailer(true);
-        try {
-            $mail->isSMTP();
-            $mail->Host     = MAIL_SMTP_HOST;
-            $mail->Port     = (int) MAIL_SMTP_PORTA;
-            $mail->SMTPAuth = true;
-            $mail->Username = MAIL_USUARIO;
-            $mail->Password = MAIL_SENHA;
-            // Limita a espera: um servidor de e-mail lento não pode travar o site
-            $mail->Timeout  = 12;
-            $mail->getSMTPInstance()->Timelimit = 12;
-            if ((int) MAIL_SMTP_PORTA === 465) {
-                $mail->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
-            } elseif ((int) MAIL_SMTP_PORTA === 587) {
-                $mail->SMTPSecure = PHPMailer::ENCRYPTION_STARTTLS;
+        if (email_provedor() === 'brevo') {
+            $resultado = enviar_email_brevo($para, $assunto, $html, $texto);
+            if ($resultado['ok']) {
+                $status = 'enviado';
             } else {
-                $mail->SMTPAutoTLS = false; // outras portas: servidores de teste locais
+                $status = 'falhou';
+                $erro = mb_substr((string) $resultado['erro'], 0, 255);
+                error_log('[Sentrix] Falha ao enviar e-mail pela API Brevo: ' . $erro);
             }
-            $mail->CharSet = PHPMailer::CHARSET_UTF8;
-            $mail->setFrom(MAIL_USUARIO, MAIL_REMETENTE_NOME);
-            $mail->addAddress($para);
-            $mail->Subject = $assunto;
-            $mail->isHTML(true);
-            $mail->Body    = $html;
-            $mail->AltBody = $texto;
-            $mail->send();
-            $status = 'enviado';
-        } catch (Throwable $e) {
-            $status = 'falhou';
-            $erro   = mb_substr($mail->ErrorInfo ?: $e->getMessage(), 0, 255);
-            error_log('[Sentrix] Falha ao enviar e-mail: ' . $erro);
+        } else {
+            $mail = new PHPMailer(true);
+            try {
+                $mail->isSMTP();
+                $mail->Host     = MAIL_SMTP_HOST;
+                $mail->Port     = (int) MAIL_SMTP_PORTA;
+                $mail->SMTPAuth = true;
+                $mail->Username = MAIL_USUARIO;
+                $mail->Password = MAIL_SENHA;
+                $mail->Timeout  = 12;
+                $mail->getSMTPInstance()->Timelimit = 12;
+                if ((int) MAIL_SMTP_PORTA === 465) {
+                    $mail->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
+                } elseif ((int) MAIL_SMTP_PORTA === 587) {
+                    $mail->SMTPSecure = PHPMailer::ENCRYPTION_STARTTLS;
+                } else {
+                    $mail->SMTPAutoTLS = false;
+                }
+                $mail->CharSet = PHPMailer::CHARSET_UTF8;
+                $mail->setFrom(MAIL_USUARIO, MAIL_REMETENTE_NOME);
+                $mail->addAddress($para);
+                $mail->Subject = $assunto;
+                $mail->isHTML(true);
+                $mail->Body    = $html;
+                $mail->AltBody = $texto;
+                $mail->send();
+                $status = 'enviado';
+            } catch (Throwable $e) {
+                $status = 'falhou';
+                $erro   = mb_substr($mail->ErrorInfo ?: $e->getMessage(), 0, 255);
+                error_log('[Sentrix] Falha ao enviar e-mail: ' . $erro);
+            }
         }
     }
 
@@ -81,15 +186,24 @@ function enviar_email(PDO $pdo, ?int $usuarioId, string $para, string $assunto, 
     return ['status' => $status, 'erro' => $erro];
 }
 
-/** Explica em português os erros de SMTP mais comuns. */
+/** Explica em português os erros mais comuns dos provedores de e-mail. */
 function explicar_erro_email(?string $erro): string
 {
     $erro = (string) $erro;
+    if (stripos($erro, 'Brevo HTTP 401') !== false || stripos($erro, 'unauthorized') !== false) {
+        return 'A Brevo recusou a chave da API. Confira a variável BREVO_API_KEY no Render.';
+    }
+    if (stripos($erro, 'Brevo HTTP 400') !== false || stripos($erro, 'Brevo HTTP 403') !== false) {
+        return 'A Brevo recusou o remetente ou a mensagem. Confira se BREVO_SENDER_EMAIL está cadastrado e verificado na Brevo.';
+    }
+    if (stripos($erro, 'HTTPS com a Brevo') !== false) {
+        return 'Não foi possível acessar a API da Brevo por HTTPS. Confira os logs do serviço no Render e tente novamente.';
+    }
     if (stripos($erro, 'authenticate') !== false || stripos($erro, 'Username and Password') !== false) {
-        return 'O Gmail recusou o login. Confira o e-mail e use uma "senha de app" de 16 letras (não a senha normal da conta).';
+        return 'O Gmail recusou o login. Confira o e-mail e use uma senha de app (não a senha normal da conta).';
     }
     if (stripos($erro, 'connect') !== false) {
-        return 'Não foi possível conectar ao servidor de e-mail. Verifique a internet do computador.';
+        return 'Não foi possível conectar ao servidor SMTP. No Render Free, use a API HTTPS da Brevo em vez de SMTP.';
     }
     return 'Falha no envio do e-mail' . ($erro ? ": {$erro}" : '.');
 }
