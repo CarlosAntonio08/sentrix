@@ -14,6 +14,12 @@ define('SITE_NAME', 'Sentrix Guard Flow');
 // false = mostra mensagem genérica e grava o detalhe no log do PHP (produção)
 define('APP_DEBUG', filter_var(getenv('SENTRIX_DEBUG') ?: 'false', FILTER_VALIDATE_BOOLEAN));
 
+defined('BANCO_GERENCIADO') || define(
+    'BANCO_GERENCIADO',
+    filter_var(getenv('SENTRIX_BANCO_GERENCIADO') ?: 'false', FILTER_VALIDATE_BOOLEAN)
+);
+
+
 // Banco de dados (MySQL / MariaDB)
 // O instalador (instalar.php) grava em config/config.local.php as credenciais
 // digitadas por você quando forem diferentes do padrão do XAMPP (root, sem senha).
