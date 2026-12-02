@@ -20,6 +20,43 @@ function redirecionar(string $url): void
     exit;
 }
 
+/**
+ * Retorna a URL base do sistema.
+ * Compatível com hospedagem HTTPS no Render.
+ */
+function url_base(): string
+{
+    $base = defined('APP_URL') ? trim((string) APP_URL) : '';
+
+    if ($base !== '') {
+        return rtrim($base, '/') . '/';
+    }
+
+    $host = (string) (
+        $_SERVER['HTTP_HOST']
+        ?? $_SERVER['SERVER_NAME']
+        ?? ''
+    );
+
+    $host = preg_replace('/[^a-zA-Z0-9.:\-\[\]]/', '', $host);
+
+    if ($host === '') {
+        return '/';
+    }
+
+    $protocoloEncaminhado = strtolower(
+        trim(explode(',', (string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''))[0])
+    );
+
+    $https = (
+        (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || $protocoloEncaminhado === 'https'
+    );
+
+    return ($https ? 'https' : 'http') . '://' . $host . '/';
+}
+
+
 /** IP de quem fez a requisição (para auditoria). */
 function ip_cliente(): string
 {
